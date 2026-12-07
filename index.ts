@@ -40,7 +40,12 @@ import { execSync } from "child_process";
 import { hostname, userInfo } from "os";
 import { trace, context, SpanStatusCode, type Span, type Tracer } from "@opentelemetry/api";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
-import { BatchSpanProcessor, ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
+import {
+  BatchSpanProcessor,
+  ConsoleSpanExporter,
+  type ReadableSpan,
+  type SpanExporter,
+} from "@opentelemetry/sdk-trace-base";
 import { OTLPTraceExporter as OTLPTraceExporterHttp } from "@opentelemetry/exporter-trace-otlp-http";
 import { OTLPTraceExporter as OTLPTraceExporterProto } from "@opentelemetry/exporter-trace-otlp-proto";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http";
@@ -115,11 +120,18 @@ export default function (pi: ExtensionAPI) {
   // --- Trace provider ---
   const traceProvider = new NodeTracerProvider({ resource });
 
-  const traceExporter = usesJsonTraceProtocol(traceProtocol)
-    ? new OTLPTraceExporterHttp({ url: tracesEndpoint })
-    : new OTLPTraceExporterProto({ url: tracesEndpoint });
+  const traceExporter = new RetryingSpanExporter(
+    usesJsonTraceProtocol(traceProtocol)
+      ? new OTLPTraceExporterHttp({ url: tracesEndpoint, keepAlive: false })
+      : new OTLPTraceExporterProto({ url: tracesEndpoint, keepAlive: false })
+  );
 
-  traceProvider.addSpanProcessor(new BatchSpanProcessor(traceExporter));
+  // Export often so shutdown only has to flush a small batch, and do not
+  // reuse idle sockets: the OpenShell egress proxy may close them while pi
+  // is idle, which otherwise makes the final flush fail with "socket hang up".
+  traceProvider.addSpanProcessor(
+    new BatchSpanProcessor(traceExporter, { scheduledDelayMillis: 1000 })
+  );
   if (debug) {
     traceProvider.addSpanProcessor(new BatchSpanProcessor(new ConsoleSpanExporter()));
   }
@@ -135,7 +147,7 @@ export default function (pi: ExtensionAPI) {
   if (metricsExporter === "otlp") {
     readers.push(
       new PeriodicExportingMetricReader({
-        exporter: new OTLPMetricExporter({ url: metricsEndpoint }),
+        exporter: new OTLPMetricExporter({ url: metricsEndpoint, keepAlive: false }),
         exportIntervalMillis: metricInterval,
       })
     );
@@ -489,4 +501,61 @@ function resolveOtlpHttpEndpoint(endpoint: string, signal: "traces" | "metrics")
 function usesJsonTraceProtocol(protocol: string): boolean {
   const normalized = protocol.trim().toLowerCase();
   return normalized === "http/json" || normalized === "json";
+}
+
+type ExportCallback = Parameters<SpanExporter["export"]>[1];
+
+// ExportResultCode.SUCCESS from @opentelemetry/core; kept local to avoid
+// mixing the trace SDK's core 1.x with the top-level core 2.x.
+const EXPORT_RESULT_SUCCESS = 0;
+
+/**
+ * The OTLP exporter treats an HTTP "socket hang up" as non-retryable when the
+ * error has no code, which is common when an egress proxy closes a connection
+ * during shutdown. Retry those network failures once on a fresh connection.
+ */
+class RetryingSpanExporter implements SpanExporter {
+  private readonly exporter: SpanExporter;
+  private readonly retries: number;
+  private readonly delayMs: number;
+
+  constructor(exporter: SpanExporter, retries = 1, delayMs = 100) {
+    this.exporter = exporter;
+    this.retries = retries;
+    this.delayMs = delayMs;
+  }
+
+  export(spans: ReadableSpan[], resultCallback: ExportCallback): void {
+    let attempt = 0;
+    const run = () => {
+      this.exporter.export(spans, (result) => {
+        if (
+          result.code === EXPORT_RESULT_SUCCESS ||
+          attempt >= this.retries ||
+          !isRetryableExportError(result.error)
+        ) {
+          resultCallback(result);
+          return;
+        }
+        attempt++;
+        setTimeout(run, this.delayMs);
+      });
+    };
+    run();
+  }
+
+  shutdown(): Promise<void> {
+    return this.exporter.shutdown();
+  }
+
+  forceFlush(): Promise<void> {
+    return this.exporter.forceFlush?.() ?? Promise.resolve();
+  }
+}
+
+function isRetryableExportError(error: Error | undefined): boolean {
+  if (!error) return false;
+  if (error.message.toLowerCase().includes("socket hang up")) return true;
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ECONNRESET" || code === "EPIPE" || code === "ETIMEDOUT";
 }
