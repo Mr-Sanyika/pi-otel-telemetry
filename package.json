@@ -1,6 +1,6 @@
 {
   "name": "pi-otel-telemetry",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "OpenTelemetry traces & metrics extension for pi coding agent",
   "keywords": ["pi-package", "opentelemetry", "otel", "telemetry", "tracing", "metrics"],
   "author": "Maksym Prokopov",

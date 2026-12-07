@@ -9,7 +9,7 @@
  *   OTEL_EXPORTER_OTLP_METRICS_ENDPOINT - Metrics endpoint override
  *   OTEL_EXPORTER_OTLP_PROTOCOL         - OTLP/HTTP encoding: http/protobuf (default) or http/json
  *   OTEL_EXPORTER_OTLP_TRACES_PROTOCOL  - Per-signal trace encoding override
- *   OTEL_METRICS_EXPORTER               - "otlp" enables metric export (default: none)
+ *   OTEL_METRICS_EXPORTER               - "otlp" enables metric export (default: otlp)
  *   OTEL_SERVICE_NAME                   - Service name (default: pi-coding-agent)
  *   PI_OTEL_ENABLED                     - Enable/disable (default: true)
  *   PI_OTEL_DEBUG                       - Log spans to console (default: false)
@@ -38,6 +38,7 @@ import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-age
 
 import { execSync } from "child_process";
 import { hostname, userInfo } from "os";
+import { readFileSync } from "node:fs";
 import { trace, context, SpanStatusCode, type Span, type Tracer } from "@opentelemetry/api";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import {
@@ -62,6 +63,9 @@ export default function (pi: ExtensionAPI) {
   if (!enabled) return;
 
   const debug = process.env.PI_OTEL_DEBUG === "true";
+  // Off by default: prompt and response text is sensitive and can be large.
+  // Phoenix reads input.value/output.value for the span's message panes.
+  const captureContent = process.env.PI_OTEL_CAPTURE_CONTENT === "true";
   const endpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT || "http://localhost:4318";
   const tracesEndpoint = resolveOtlpHttpEndpoint(
     process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT || endpoint,
@@ -72,7 +76,7 @@ export default function (pi: ExtensionAPI) {
     process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL ||
     process.env.OTEL_EXPORTER_OTLP_PROTOCOL ||
     "http/protobuf";
-  const metricsExporter = (process.env.OTEL_METRICS_EXPORTER || "none").trim().toLowerCase();
+  const metricsExporter = (process.env.OTEL_METRICS_EXPORTER || "otlp").trim().toLowerCase();
   const metricInterval = parseInt(process.env.OTEL_METRIC_EXPORT_INTERVAL || "10000", 10);
   const metricsEndpoint = resolveOtlpHttpEndpoint(
     process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT || endpoint,
@@ -204,30 +208,94 @@ export default function (pi: ExtensionAPI) {
   const toolSpans = new Map<string, { span: Span; ctx: typeof agentCtx; startTime: number }>();
 
   let turnCount = 0;
+  let promptCount = 0;
   let totalToolCalls = 0;
   let totalTokensIn = 0;
   let totalTokensOut = 0;
+  let totalCost = 0;
   let sessionStartTime = 0;
+  let sessionId = "ephemeral";
   let currentModel = "";
+  let modelName = "";
+  let modelSystem = "";
+  let seededFromFile = false;
+
+  const rememberModel = (model: { provider?: string; id?: string } | undefined): void => {
+    if (!model) return;
+    currentModel = model.provider && model.id ? `${model.provider}/${model.id}` : currentModel;
+    if (model.id) modelName = model.id;
+    if (model.provider) modelSystem = model.provider;
+  };
+
+  // Running totals, used for the session span and for the per-run snapshots.
+  // `session.tokens.input` includes cache reads and writes, matching the
+  // `llm.usage.*` accounting on turn spans.
+  const sessionStats = (): Record<string, number | string | boolean> => ({
+    "session.id": sessionId,
+    "session.turns": turnCount,
+    "session.prompts": promptCount,
+    "session.tool_calls": totalToolCalls,
+    "session.tokens.input": totalTokensIn,
+    "session.tokens.output": totalTokensOut,
+    "session.tokens.total": totalTokensIn + totalTokensOut,
+    "session.cost.total": Number(totalCost.toFixed(6)),
+    "session.duration_s":
+      sessionStartTime > 0 ? Math.round((Date.now() - sessionStartTime) / 100) / 10 : 0,
+    "session.seeded_from_file": seededFromFile,
+    "session.process_id": process.pid,
+    ...(currentModel ? { "llm.model": currentModel } : {}),
+    ...(modelName ? { "llm.model_name": modelName } : {}),
+    ...(modelSystem ? { "llm.system": modelSystem } : {}),
+  });
+
+  const updateSessionSpan = (): void => {
+    if (!sessionSpan) return;
+    for (const [key, value] of Object.entries(sessionStats())) {
+      sessionSpan.setAttribute(key, value);
+    }
+  };
 
   // --- Session lifecycle ---
   pi.on("session_start", async (_event, ctx) => {
     sessionStartTime = Date.now();
+    sessionId = ctx.sessionManager.getSessionFile() ?? "ephemeral";
+    // model_select does not fire when a session is restored, so read the
+    // active model here to initialize model-dependent state.
+    rememberModel(ctx.model);
+    turnCount = 0;
+    promptCount = 0;
+    totalToolCalls = 0;
+    totalTokensIn = 0;
+    totalTokensOut = 0;
+    totalCost = 0;
+
+    // A resumed session, a /reload, or a resumed sandbox starts a new process
+    // with an existing transcript. Seed the counters from the persisted
+    // assistant messages so the session span describes the whole session
+    // instead of only the turns this process happened to see.
+    const seeded = readSessionTotals(sessionId);
+    seededFromFile = seeded !== undefined;
+    if (seeded) {
+      turnCount = seeded.turns;
+      totalToolCalls = seeded.toolCalls;
+      totalTokensIn = seeded.tokensIn;
+      totalTokensOut = seeded.tokensOut;
+      totalCost = seeded.cost;
+    }
+
     sessionSpan = tracer.startSpan("session", {
       attributes: {
-        "session.id": ctx.sessionManager.getSessionFile() ?? "ephemeral",
         "session.cwd": ctx.cwd,
         "user.email": account.email,
         "user.name": account.userName,
         "user.full_name": account.gitName,
         "host.name": account.hostname,
+        // OpenInference: makes the span visible as an agent run in Phoenix.
+        "openinference.span.kind": "AGENT",
+        ...sessionStats(),
       },
     });
     sessionCtx = trace.setSpan(context.active(), sessionSpan);
-    turnCount = 0;
-    totalToolCalls = 0;
-    totalTokensIn = 0;
-    totalTokensOut = 0;
 
     if (debug) {
       ctx.ui.setStatus("otel", ctx.ui.theme.fg("dim", "📡 OTEL active"));
@@ -242,10 +310,7 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (sessionSpan) {
-      sessionSpan.setAttribute("session.turns", turnCount);
-      sessionSpan.setAttribute("session.tool_calls", totalToolCalls);
-      sessionSpan.setAttribute("session.tokens.input", totalTokensIn);
-      sessionSpan.setAttribute("session.tokens.output", totalTokensOut);
+      updateSessionSpan();
       sessionSpan.setStatus({ code: SpanStatusCode.OK });
       sessionSpan.end();
       sessionSpan = undefined;
@@ -273,6 +338,7 @@ export default function (pi: ExtensionAPI) {
 
   // --- Agent (per user prompt) ---
   pi.on("agent_start", async (_event, _ctx) => {
+    promptCount++;
     promptsCounter.add(1, commonMetricAttrs);
 
     agentSpan = tracer.startSpan(
@@ -280,6 +346,7 @@ export default function (pi: ExtensionAPI) {
       {
         attributes: {
           "agent.turn_count": 0,
+          "openinference.span.kind": "AGENT",
         },
       },
       sessionCtx
@@ -296,10 +363,61 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
+  // --- Token usage ---
+  // Count usage on message_end, not turn_end: an aborted, failed, or retried
+  // turn may never reach turn_end, but every finalized assistant message
+  // carries its usage. Each message is counted exactly once.
+  pi.on("message_end", async (event) => {
+    const msg = event.message as any;
+
+    // Capture on the active turn span: the user message is finalized after
+    // turn_start, so attaching there keeps input and output on the same span.
+    if (captureContent && turnSpan) {
+      const text = messageText(msg);
+      if (text && msg?.role === "user") {
+        turnSpan.setAttribute("input.value", truncate(text, 20_000));
+        turnSpan.setAttribute("input.mime_type", "text/plain");
+      } else if (text && msg?.role === "assistant") {
+        turnSpan.setAttribute("output.value", truncate(text, 20_000));
+        turnSpan.setAttribute("output.mime_type", "text/plain");
+      }
+    }
+
+    if (msg?.role !== "assistant" || !msg.usage) return;
+
+    const inputTokens = msg.usage.input ?? 0;
+    const outputTokens = msg.usage.output ?? 0;
+    const cacheRead = msg.usage.cacheRead ?? 0;
+    const cacheWrite = msg.usage.cacheWrite ?? 0;
+    const promptTokens = inputTokens + cacheRead + cacheWrite;
+    const cost = msg.usage.cost?.total ?? 0;
+    totalTokensIn += promptTokens;
+    totalTokensOut += outputTokens;
+    totalCost += cost;
+
+    // OpenInference attribute names. Phoenix reads these at ingest to fill its
+    // llm_token_count_* columns, which is what the project Metrics tab
+    // aggregates; it ignores OTLP metrics and the custom llm.usage.* names.
+    if (turnSpan) {
+      turnSpan.setAttribute("llm.token_count.prompt", promptTokens);
+      turnSpan.setAttribute("llm.token_count.completion", outputTokens);
+      turnSpan.setAttribute("llm.token_count.total", promptTokens + outputTokens);
+      turnSpan.setAttribute("llm.token_count.prompt_details.cache_read", cacheRead);
+      turnSpan.setAttribute("llm.token_count.prompt_details.cache_write", cacheWrite);
+      turnSpan.setAttribute("llm.cost.total", cost);
+    }
+
+    // Record token metrics (no model label to avoid series fragmentation)
+    tokensInputCounter.add(promptTokens, commonMetricAttrs);
+    tokensOutputCounter.add(outputTokens, commonMetricAttrs);
+    updateSessionSpan();
+  });
+
   // --- Turn (per LLM call + tool execution) ---
-  pi.on("turn_start", async (event) => {
+  pi.on("turn_start", async (event, ctx) => {
     turnCount++;
     turnsCounter.add(1, commonMetricAttrs);
+    rememberModel(ctx.model);
 
     turnSpan = tracer.startSpan(
       "agent.turn",
@@ -307,6 +425,10 @@ export default function (pi: ExtensionAPI) {
         attributes: {
           "turn.index": event.turnIndex,
           "turn.number": turnCount,
+          // OpenInference: this is an LLM call, so Phoenix counts its tokens.
+          "openinference.span.kind": "LLM",
+          ...(modelName ? { "llm.model_name": modelName } : {}),
+          ...(modelSystem ? { "llm.system": modelSystem } : {}),
         },
       },
       agentCtx
@@ -334,12 +456,7 @@ export default function (pi: ExtensionAPI) {
         turnSpan.setAttribute("llm.usage.cache_read_tokens", cacheRead);
         turnSpan.setAttribute("llm.usage.cache_write_tokens", cacheWrite);
         turnSpan.setAttribute("llm.usage.total_tokens", msg.usage.totalTokens ?? 0);
-        totalTokensIn += inputTokens + cacheRead + cacheWrite;
-        totalTokensOut += outputTokens;
-
-        // Record token metrics (no model label to avoid series fragmentation)
-        tokensInputCounter.add(inputTokens + cacheRead + cacheWrite, commonMetricAttrs);
-        tokensOutputCounter.add(outputTokens, commonMetricAttrs);
+        turnSpan.setAttribute("llm.usage.cost_total", msg.usage.cost?.total ?? 0);
       }
 
       turnSpan.setStatus({ code: SpanStatusCode.OK });
@@ -360,6 +477,7 @@ export default function (pi: ExtensionAPI) {
           "tool.name": event.toolName,
           "tool.call_id": event.toolCallId,
           "tool.args_summary": summarizeArgs(event.toolName, event.args),
+          "openinference.span.kind": "TOOL",
         },
       },
       turnCtx
@@ -396,10 +514,12 @@ export default function (pi: ExtensionAPI) {
 
   // --- Model selection ---
   pi.on("model_select", async (event) => {
-    currentModel = `${event.model.provider}/${event.model.id}`;
+    rememberModel(event.model);
 
     if (sessionSpan) {
       sessionSpan.setAttribute("llm.model", currentModel);
+      if (modelName) sessionSpan.setAttribute("llm.model_name", modelName);
+      if (modelSystem) sessionSpan.setAttribute("llm.system", modelSystem);
 
       if (event.previousModel) {
         const prevId = `${event.previousModel.provider}/${event.previousModel.id}`;
@@ -429,6 +549,84 @@ export default function (pi: ExtensionAPI) {
       });
     }
   });
+
+  // --- Session snapshot ---
+  // The session span only exports when the process exits, and a sandbox that
+  // is killed (or left running) never ends it. Emit a short span with the
+  // running totals at every settled boundary and push it out right away, so
+  // Phoenix sees session.tokens.* while the session is still going.
+  pi.on("agent_settled", async () => {
+    if (!sessionSpan) return;
+    updateSessionSpan();
+    const snapshot = tracer.startSpan(
+      "session.stats",
+      { attributes: { ...sessionStats(), "session.snapshot": true } },
+      sessionCtx
+    );
+    snapshot.setStatus({ code: SpanStatusCode.OK });
+    snapshot.end();
+    void traceProvider.forceFlush().catch((error: unknown) => {
+      if (debug) {
+        console.error(`[pi-otel-telemetry] snapshot flush failed: ${String(error)}`);
+      }
+    });
+  });
+}
+
+interface SessionTotals {
+  turns: number;
+  toolCalls: number;
+  tokensIn: number;
+  tokensOut: number;
+  cost: number;
+}
+
+/**
+ * Sum assistant-message usage already persisted in a session file.
+ *
+ * Pi appends one JSON record per line. Reads tolerate malformed or partial
+ * records (a session file may end mid-write) and return undefined for
+ * ephemeral or unreadable sessions.
+ */
+function readSessionTotals(file: string): SessionTotals | undefined {
+  if (!file || file === "ephemeral") return undefined;
+
+  let source: string;
+  try {
+    source = readFileSync(file, "utf-8");
+  } catch {
+    return undefined;
+  }
+
+  const totals: SessionTotals = { turns: 0, toolCalls: 0, tokensIn: 0, tokensOut: 0, cost: 0 };
+
+  for (const line of source.split("\n")) {
+    if (!line.trim()) continue;
+    let record: any;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (record?.type !== "message") continue;
+    const message = record.message;
+    if (message?.role !== "assistant") continue;
+
+    totals.turns++;
+    if (Array.isArray(message.content)) {
+      totals.toolCalls += message.content.filter((part: any) => part?.type === "toolCall").length;
+    }
+    if (message.usage) {
+      totals.tokensIn +=
+        (message.usage.input ?? 0) +
+        (message.usage.cacheRead ?? 0) +
+        (message.usage.cacheWrite ?? 0);
+      totals.tokensOut += message.usage.output ?? 0;
+      totals.cost += message.usage.cost?.total ?? 0;
+    }
+  }
+
+  return totals.turns > 0 || totals.toolCalls > 0 ? totals : undefined;
 }
 
 /**
@@ -458,6 +656,17 @@ function summarizeArgs(toolName: string, args: any): string {
 
 function truncate(str: string, maxLen: number): string {
   return str.length > maxLen ? str.slice(0, maxLen) + "…" : str;
+}
+
+/** Concatenate the text parts of a message, ignoring tool calls and images. */
+function messageText(message: any): string {
+  const content = message?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((part: any) => part?.type === "text" && typeof part.text === "string")
+    .map((part: any) => part.text)
+    .join("\n");
 }
 
 /**

@@ -12,13 +12,68 @@ session                          (root span, entire session lifecycle)
 │       ├── tool.bash            (tool execution span)
 │       ├── tool.read            (tool execution span)
 │       └── tool.edit            (tool execution span)
+├── session.stats                (running totals, one per settled run)
 ├── model.changed                (span event on model switch)
 └── session.compacted            (span event on compaction)
 ```
 
+The `session` span only ends when the process exits, so a long-running
+session, a killed sandbox, or a `pi` that never quits leaves Phoenix with
+nothing. A short `session.stats` child span with the running totals is
+appended at every settled boundary (`agent_settled`) and flushed immediately,
+so `session.tokens.*`, turns, tool calls, and cost are visible while the
+session is still going.
+
+Session counters are seeded from the session file at startup. Resuming a
+session, `/reload`, or restarting a sandbox therefore reports the totals for
+the whole session instead of starting again from zero. `session.process_id`
+identifies the process that produced a span and `session.seeded_from_file`
+marks seeded totals.
+
+## Arize Phoenix compatibility (OpenInference)
+
+Phoenix does **not** ingest OTLP metrics: its REST API has no metrics route
+(`POST /v1/metrics` answers `405 Method Not Allowed`) and the database has no
+metrics tables. The "Metrics" tab on a Phoenix project is computed from
+*spans*: it sums the `llm_token_count_prompt` / `llm_token_count_completion`
+columns, which the OTLP receiver fills from OpenInference span attributes on
+spans whose kind is `LLM`.
+
+This extension therefore emits OpenInference attributes in addition to its own
+names:
+
+| Attribute | Set on | Value |
+|-----------|--------|-------|
+| `openinference.span.kind` | session, agent.prompt = `AGENT`; agent.turn = `LLM`; tool.* = `TOOL` | Span kind Phoenix indexes |
+| `llm.model_name` | session + agent.turn | Model id (e.g. `deepseek-v4.1-flash:cloud`) |
+| `llm.system` | session + agent.turn | Provider id (e.g. `ollama`) |
+| `llm.token_count.prompt` | agent.turn | Prompt tokens, including cache reads/writes |
+| `llm.token_count.completion` | agent.turn | Output tokens |
+| `llm.token_count.total` | agent.turn | Prompt + completion |
+| `llm.token_count.prompt_details.cache_read` / `.cache_write` | agent.turn | Cache breakdown |
+| `llm.cost.total` | agent.turn | Cost reported by the provider |
+
+Without those, every span is stored as `span_kind=UNKNOWN` with no token
+columns, and Phoenix's Metrics, token charts, model grouping, and cost views
+stay empty even though the custom `llm.usage.*` / `session.tokens.*`
+attributes are present.
+
+Prompt and response text is opt-in:
+
+```bash
+PI_OTEL_CAPTURE_CONTENT=true pi
+```
+
+That adds `input.value` / `output.value` (text/plain, truncated at 20k chars)
+to each LLM span, which Phoenix shows in the span's message panes. Leave it
+off when the agent runs behind a proxy that rejects credential placeholders in
+request bodies: captured text becomes part of the OTLP export body, so an env
+dump containing a placeholder would make `/v1/traces` fail the same way model
+requests do.
+
 ## Metrics
 
-Metrics are disabled by default. Set `OTEL_METRICS_EXPORTER=otlp` to enable them.
+Metrics are exported by default via OTLP. Set `OTEL_METRICS_EXPORTER=none` to disable them. Note that Phoenix ingests traces, not OTLP metrics (it answers `405 Method Not Allowed` on `/v1/metrics`); point `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` at a metrics backend (Prometheus/Mimir/Alloy, etc.) if you want the metrics.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
@@ -30,6 +85,12 @@ Metrics are disabled by default. Set `OTEL_METRICS_EXPORTER=otlp` to enable them
 | `pi.turns` | Counter | — | Total LLM turns |
 | `pi.prompts` | Counter | — | Total user prompts |
 | `pi.session.duration` | Histogram (s) | — | Session duration |
+
+These are OTLP **metrics** (`meter.createCounter`), separate from the span
+attributes. Phoenix shows token counts, model grouping, and cost from the
+spans (see [Arize Phoenix compatibility](#arize-phoenix-compatibility-openinference)),
+not from these counters. Use `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` to send the
+counters to Prometheus/Mimir/Alloy if you also want them as metrics.
 
 ## Account Identity
 
@@ -51,10 +112,17 @@ These propagate to every metric data point and trace span, enabling per-user fil
 |-----------|-------------|
 | `session.id` | Session file path or "ephemeral" |
 | `session.cwd` | Working directory |
-| `session.turns` | Total turn count |
+| `session.turns` | Total turn count (seeded from the session file when resuming) |
+| `session.prompts` | User prompts handled in this process |
 | `session.tool_calls` | Total tool calls |
-| `session.tokens.input` | Total input tokens |
+| `session.tokens.input` | Total input tokens, including cache reads and writes |
 | `session.tokens.output` | Total output tokens |
+| `session.tokens.total` | Input + output tokens |
+| `session.cost.total` | Total cost reported by the provider, when available |
+| `session.duration_s` | Seconds this process has been running the session |
+| `session.seeded_from_file` | True when the counters were seeded from the session file |
+| `session.process_id` | PID of the process that emitted the span |
+| `session.snapshot` | On `session.stats` only: always true |
 | `llm.model` | Current model (provider/id) |
 | `user.email` | User email (from git config or env) |
 | `user.name` | OS username |
@@ -67,8 +135,15 @@ These propagate to every metric data point and trace span, enabling per-user fil
 | `turn.index` | Turn index within agent prompt |
 | `turn.number` | Global turn number in session |
 | `turn.tool_results` | Number of tool results |
-| `llm.usage.input_tokens` | Tokens consumed (input) |
+| `llm.usage.input_tokens` | Tokens consumed (input, excluding cache) |
 | `llm.usage.output_tokens` | Tokens produced (output) |
+| `llm.usage.cache_read_tokens` | Tokens served from the provider cache |
+| `llm.usage.cache_write_tokens` | Tokens written to the provider cache |
+| `llm.usage.total_tokens` | Total tokens reported by the provider |
+| `llm.usage.cost_total` | Cost reported by the provider, when available |
+
+Usage is recorded on every finalized assistant message, so a turn that is
+aborted or retried still contributes its tokens.
 
 ### Tool span
 | Attribute | Description |
@@ -88,7 +163,8 @@ These propagate to every metric data point and trace span, enabling per-user fil
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | — | Explicit OTLP HTTP metrics endpoint override |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | OTLP/HTTP encoding: `http/protobuf` or `http/json` |
 | `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | — | Per-signal trace encoding override |
-| `OTEL_METRICS_EXPORTER` | `none` | Set to `otlp` to enable metric export |
+| `OTEL_METRICS_EXPORTER` | `otlp` | Set to `none` to disable metric export |
+| `PI_OTEL_CAPTURE_CONTENT` | `false` | Set to `true` to add `input.value` / `output.value` to LLM spans |
 | `OTEL_SERVICE_NAME` | `pi-coding-agent` | Service name in traces |
 | `PI_OTEL_ENABLED` | `true` | Set to `false` to disable |
 | `PI_OTEL_DEBUG` | `false` | Set to `true` to also log spans/metrics to console |
