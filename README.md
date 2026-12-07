@@ -18,6 +18,8 @@ session                          (root span, entire session lifecycle)
 
 ## Metrics
 
+Metrics are disabled by default. Set `OTEL_METRICS_EXPORTER=otlp` to enable them.
+
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `pi.tokens.input` | Counter | — | Total input tokens consumed |
@@ -84,6 +86,9 @@ These propagate to every metric data point and trace span, enabling per-user fil
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | Base OTLP HTTP endpoint. `/v1/traces` and `/v1/metrics` are appended automatically unless per-signal endpoints are set. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | — | Explicit OTLP HTTP traces endpoint override |
 | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | — | Explicit OTLP HTTP metrics endpoint override |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | OTLP/HTTP encoding: `http/protobuf` or `http/json` |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | — | Per-signal trace encoding override |
+| `OTEL_METRICS_EXPORTER` | `none` | Set to `otlp` to enable metric export |
 | `OTEL_SERVICE_NAME` | `pi-coding-agent` | Service name in traces |
 | `PI_OTEL_ENABLED` | `true` | Set to `false` to disable |
 | `PI_OTEL_DEBUG` | `false` | Set to `true` to also log spans/metrics to console |
@@ -117,6 +122,18 @@ pi
 # Open Jaeger UI
 open http://localhost:16686
 ```
+
+### With Arize Phoenix
+
+Phoenix' OTLP HTTP endpoint only accepts protobuf, which is the default:
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:6006 \
+OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <phoenix-api-key>,x-project-name=<project>" \
+pi
+```
+
+Use `OTEL_EXPORTER_OTLP_PROTOCOL=http/json` only for collectors that accept OTLP/JSON.
 
 ### With Grafana Tempo / Alloy
 

@@ -7,6 +7,9 @@
  *   OTEL_EXPORTER_OTLP_ENDPOINT         - Base OTLP HTTP endpoint (default: http://localhost:4318)
  *   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT  - Trace endpoint override
  *   OTEL_EXPORTER_OTLP_METRICS_ENDPOINT - Metrics endpoint override
+ *   OTEL_EXPORTER_OTLP_PROTOCOL         - OTLP/HTTP encoding: http/protobuf (default) or http/json
+ *   OTEL_EXPORTER_OTLP_TRACES_PROTOCOL  - Per-signal trace encoding override
+ *   OTEL_METRICS_EXPORTER               - "otlp" enables metric export (default: none)
  *   OTEL_SERVICE_NAME                   - Service name (default: pi-coding-agent)
  *   PI_OTEL_ENABLED                     - Enable/disable (default: true)
  *   PI_OTEL_DEBUG                       - Log spans to console (default: false)
@@ -38,7 +41,8 @@ import { hostname, userInfo } from "os";
 import { trace, context, SpanStatusCode, type Span, type Tracer } from "@opentelemetry/api";
 import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 import { BatchSpanProcessor, ConsoleSpanExporter } from "@opentelemetry/sdk-trace-base";
-import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http";
+import { OTLPTraceExporter as OTLPTraceExporterHttp } from "@opentelemetry/exporter-trace-otlp-http";
+import { OTLPTraceExporter as OTLPTraceExporterProto } from "@opentelemetry/exporter-trace-otlp-proto";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http";
 import {
   MeterProvider,
@@ -59,6 +63,11 @@ export default function (pi: ExtensionAPI) {
     "traces"
   );
   const serviceName = process.env.OTEL_SERVICE_NAME || "pi-coding-agent";
+  const traceProtocol =
+    process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL ||
+    process.env.OTEL_EXPORTER_OTLP_PROTOCOL ||
+    "http/protobuf";
+  const metricsExporter = (process.env.OTEL_METRICS_EXPORTER || "none").trim().toLowerCase();
   const metricInterval = parseInt(process.env.OTEL_METRIC_EXPORT_INTERVAL || "10000", 10);
   const metricsEndpoint = resolveOtlpHttpEndpoint(
     process.env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT || endpoint,
@@ -106,9 +115,11 @@ export default function (pi: ExtensionAPI) {
   // --- Trace provider ---
   const traceProvider = new NodeTracerProvider({ resource });
 
-  traceProvider.addSpanProcessor(
-    new BatchSpanProcessor(new OTLPTraceExporter({ url: tracesEndpoint }))
-  );
+  const traceExporter = usesJsonTraceProtocol(traceProtocol)
+    ? new OTLPTraceExporterHttp({ url: tracesEndpoint })
+    : new OTLPTraceExporterProto({ url: tracesEndpoint });
+
+  traceProvider.addSpanProcessor(new BatchSpanProcessor(traceExporter));
   if (debug) {
     traceProvider.addSpanProcessor(new BatchSpanProcessor(new ConsoleSpanExporter()));
   }
@@ -119,12 +130,16 @@ export default function (pi: ExtensionAPI) {
   const tracer: Tracer = traceProvider.getTracer("pi-otel-extension", "1.0.0");
 
   // --- Metric provider ---
-  const metricReader = new PeriodicExportingMetricReader({
-    exporter: new OTLPMetricExporter({ url: metricsEndpoint }),
-    exportIntervalMillis: metricInterval,
-  });
+  const readers: PeriodicExportingMetricReader[] = [];
 
-  const readers: PeriodicExportingMetricReader[] = [metricReader];
+  if (metricsExporter === "otlp") {
+    readers.push(
+      new PeriodicExportingMetricReader({
+        exporter: new OTLPMetricExporter({ url: metricsEndpoint }),
+        exportIntervalMillis: metricInterval,
+      })
+    );
+  }
 
   if (debug) {
     const debugReader = new PeriodicExportingMetricReader({
@@ -464,4 +479,14 @@ function resolveOtlpHttpEndpoint(endpoint: string, signal: "traces" | "metrics")
   if (trimmed.endsWith(`/v1/${signal}`)) return trimmed;
   if (trimmed.endsWith("/v1/traces") || trimmed.endsWith("/v1/metrics")) return trimmed;
   return `${trimmed}/v1/${signal}`;
+}
+
+/**
+ * This extension only speaks OTLP/HTTP. `http/json` selects the JSON exporter;
+ * everything else, including the OTLP default `http/protobuf`, uses protobuf.
+ * `grpc` is not supported and falls back to protobuf over HTTP.
+ */
+function usesJsonTraceProtocol(protocol: string): boolean {
+  const normalized = protocol.trim().toLowerCase();
+  return normalized === "http/json" || normalized === "json";
 }

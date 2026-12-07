@@ -1,6 +1,6 @@
 {
   "name": "pi-otel-telemetry",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "OpenTelemetry traces & metrics extension for pi coding agent",
   "keywords": ["pi-package", "opentelemetry", "otel", "telemetry", "tracing", "metrics"],
   "author": "Maksym Prokopov",
@@ -13,6 +13,7 @@
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/exporter-metrics-otlp-http": "^0.213.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.57.0",
+    "@opentelemetry/exporter-trace-otlp-proto": "^0.57.0",
     "@opentelemetry/resources": "^1.30.0",
     "@opentelemetry/sdk-metrics": "^2.6.0",
     "@opentelemetry/sdk-node": "^0.57.0",
